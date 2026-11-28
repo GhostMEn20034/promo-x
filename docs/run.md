@@ -20,6 +20,8 @@ Create a realm with your clients and roles, and a mapper that puts the realm rol
 ## 2. Run the services
 
 - [promo-x-core](promo-x-core/run.md): its database and Redis, migrations, environment variables and profiles,
-  and its logs, including how to read them in Docker, Elastic Beanstalk and Kubernetes.
+  and its logs, including how to read them in Docker, Elastic Beanstalk and Kubernetes. It runs on your machine or
+  in a container, with Docker Compose; in a container, it also needs `IDP_JWK_SET_URI`, with `IDP_ISSUER_URL`
+  still on `localhost`.
 - [promo-x-dashboard](promo-x-dashboard/run.md): the staff web app. Its Keycloak client, configuration and build.
-  Start promo-x-core first.
+  Its dev server runs with `yarn start` or in a container, with Docker Compose. Start promo-x-core first.

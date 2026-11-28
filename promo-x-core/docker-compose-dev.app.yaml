@@ -1,0 +1,28 @@
+# promo-x-core itself, in a container. Run it together with docker-compose-dev.yaml, which has PostgreSQL and Redis:
+#   docker compose -f docker-compose-dev.yaml -f docker-compose-dev.app.yaml up -d --build
+services:
+  promo_x_core:
+    container_name: promo-x-core
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - SPRING_PROFILES_ACTIVE=dev
+      # The tokens the browser gets from Keycloak have iss=http://localhost:8080/..., so IDP_ISSUER_URL stays on
+      # localhost to match it. But in this container localhost isn't Keycloak, so Spring can't fetch the signing keys
+      # from the issuer URL. This points it at Keycloak's keys on promo-x-network instead
+      # (http://keycloak:8080/realms/<realm>/protocol/openid-connect/certs); iss is still checked against
+      # IDP_ISSUER_URL, without connecting to it. Compose refuses to start if IDP_JWK_SET_URI isn't set.
+      - SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWK_SET_URI=${IDP_JWK_SET_URI:?set IDP_JWK_SET_URI in .env}
+    env_file:
+      - .env
+    networks:
+      # docker-compose-dev.yaml's own network, with PostgreSQL and Redis
+      - default
+      # The shared network with Keycloak, from common-infra/dev/docker-compose.dev.yaml
+      - promo-x-network
+
+networks:
+  promo-x-network:
+    external: true
+    name: promo-x-network
