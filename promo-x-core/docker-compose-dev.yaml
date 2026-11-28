@@ -12,7 +12,7 @@ services:
       - SQL_DATABASE=${SQL_DATABASE}
       - SQL_USER=${SQL_USER}
       - SQL_PASSWORD=${SQL_PASSWORD}
-  redis_db:
+  redis:
     container_name: promox-redis-db
     image: redis:8.8.3-alpine
     ports:

@@ -4,6 +4,8 @@ How to run the promo-x-core backend and read its logs. Start Keycloak first, as 
 [Running promo-x](../run.md).
 
 - [Running locally](#running-locally)
+- [Running in Docker](#running-in-docker)
+  - [Why the issuer stays localhost](#why-the-issuer-stays-localhost)
 - [Environment variables](#environment-variables)
 - [Profiles](#profiles)
 - [Logs](#logs)
@@ -33,6 +35,7 @@ Prerequisites: JDK 25 and Docker, and Keycloak running.
 
    ```bash
    set -a; source .env; set +a
+   export SQL_HOST=localhost:5432 REDIS_HOST=localhost:6379   # if .env has the Docker hosts, db and redis
    ./mvnw flyway:migrate
    ```
 
@@ -51,15 +54,95 @@ To run the packaged jar instead, as the servers do:
 SPRING_PROFILES_ACTIVE=dev java -jar target/promox-core.jar
 ```
 
+## Running in Docker
+
+The application's container is in a compose file of its own, `docker-compose-dev.app.yaml`, used together with
+`docker-compose-dev.yaml`: Docker Compose merges the files given with `-f` into one project. Without it,
+`docker-compose-dev.yaml` starts only PostgreSQL and Redis, as in [Running locally](#running-locally).
+
+The `promo_x_core` service's image is built from `promo-x-core/Dockerfile`. It runs with the `dev` profile on
+http://localhost:8000 and reads its [variables](#environment-variables) from `.env`. The container is on two
+networks: the project's own, with PostgreSQL and Redis, and `promo-x-network`, with Keycloak.
+
+1. **Create the network and start Keycloak** first, as described in [Running promo-x](../run.md).
+   `promo-x-network` is external, so Docker Compose refuses to start the application without it.
+
+2. **Set the variables in `.env`** for the container. Inside it, `localhost` is the container itself, so the other
+   services are reached by their service names:
+
+   ```bash
+   SQL_HOST=db:5432
+   REDIS_HOST=redis:6379
+   # The issuer stays localhost: it must match the iss claim of the tokens the browser gets
+   IDP_ISSUER_URL=http://localhost:8080/realms/promo-x-dev
+   # Keycloak's signing keys, fetched through promo-x-network
+   IDP_JWK_SET_URI=http://keycloak:8080/realms/promo-x-dev/protocol/openid-connect/certs
+   ```
+
+   The compose file passes `IDP_JWK_SET_URI` to the application as `SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWK_SET_URI`.
+   It is required: without it, a `docker compose` command with `docker-compose-dev.app.yaml` fails with
+   `required variable IDP_JWK_SET_URI is missing a value`.
+
+3. **Start PostgreSQL and Redis, and apply the migrations** from your machine, since the application doesn't run
+   them at startup. Flyway connects through the published port, so it needs `localhost`:
+
+   ```bash
+   cd promo-x-core
+   docker compose -f docker-compose-dev.yaml up -d
+   set -a; source .env; set +a
+   SQL_HOST=localhost:5432 ./mvnw flyway:migrate
+   ```
+
+4. **Build and start the application**, with both files:
+
+   ```bash
+   docker compose -f docker-compose-dev.yaml -f docker-compose-dev.app.yaml up -d --build
+   ```
+
+   `--build` rebuilds the image from the current source. Without it, Docker Compose reuses the image it built last
+   time. Changing only `.env` needs no rebuild: `up -d` recreates the container with the new variables.
+
+Reading its logs, and stopping everything:
+
+```bash
+docker compose -f docker-compose-dev.yaml -f docker-compose-dev.app.yaml logs -f promo_x_core
+docker compose -f docker-compose-dev.yaml -f docker-compose-dev.app.yaml down   # the volumes, and so the data, are kept
+```
+
+Pass both files to every command on the application's container. `down` with only `docker-compose-dev.yaml` removes
+PostgreSQL and Redis but leaves the application's container running, and the project's network with it
+(`Resource is still in use`). To avoid typing both, set them once in the shell:
+
+```bash
+export COMPOSE_FILE=docker-compose-dev.yaml:docker-compose-dev.app.yaml
+docker compose up -d --build
+```
+
+### Why the issuer stays localhost
+
+The dashboard logs in through Keycloak at http://localhost:8080, so Keycloak puts
+`http://localhost:8080/realms/promo-x-dev` in each token's `iss` claim. The application rejects a token whose `iss`
+isn't exactly `IDP_ISSUER_URL`, with `The iss claim is not valid` in its DEBUG logs. Set `IDP_ISSUER_URL` to
+`http://keycloak:8080/...` and every token from the browser is rejected.
+
+But inside the container, `localhost:8080` isn't Keycloak, so the application can't fetch Keycloak's signing keys,
+or its discovery document, from the issuer URL. `IDP_JWK_SET_URI` tells it where the keys are instead. With it set,
+the application checks `iss` against `IDP_ISSUER_URL` without connecting to it, and fetches the keys from
+`keycloak:8080`, which resolves on `promo-x-network`.
+
+Run outside Docker, both URLs are the same server, so `IDP_JWK_SET_URI` isn't needed: the application finds the
+keys through the issuer's discovery document.
+
 ## Environment variables
 
 | Variable | Description |
 |---|---|
-| `SQL_HOST` | PostgreSQL host and port, e.g. `localhost:5432` |
+| `SQL_HOST` | PostgreSQL host and port: `localhost:5432` on your machine, `db:5432` in Docker |
 | `SQL_DATABASE`, `SQL_USER`, `SQL_PASSWORD` | Application database and credentials |
 | `POSTGRES_PASSWORD` | Superuser password of the dev PostgreSQL container (Docker Compose only) |
-| `REDIS_HOST`, `REDIS_PASSWORD` | Redis host and port, e.g. `localhost:6379`, and its password |
-| `IDP_ISSUER_URL` | JWT issuer, e.g. `http://localhost:8080/realms/<realm>` |
+| `REDIS_HOST`, `REDIS_PASSWORD` | Redis host and port, `localhost:6379` on your machine, `redis:6379` in Docker, and its password |
+| `IDP_ISSUER_URL` | JWT issuer, the tokens' `iss` claim: `http://localhost:8080/realms/<realm>`, in Docker too |
+| `IDP_JWK_SET_URI` | Docker Compose only: Keycloak's signing keys, `http://keycloak:8080/realms/<realm>/protocol/openid-connect/certs`. See [Why the issuer stays localhost](#why-the-issuer-stays-localhost) |
 | `SQL_POOL_MAX_SIZE` | Database connections per instance (default 10). Size it for the database server, about (DB cores × 2) + disks, shared by all instances |
 | `SQL_POOL_MIN_IDLE` | Idle connections kept open (defaults to `SQL_POOL_MAX_SIZE`, a fixed-size pool) |
 | `SPRING_PROFILES_ACTIVE` | The [profile](#profiles): `dev`, `stage` or `prod` |
@@ -168,15 +251,16 @@ java -jar target/promox-core.jar | jq -cR 'fromjson? | select(.level == "ERROR" 
 
 ### Docker
 
-The application has no Dockerfile in this repository. In whatever image runs the jar, pass the profile and the
-[variables](#environment-variables) as the container's environment, and leave the logs on stdout: Docker stores
-them.
+The image is built from `promo-x-core/Dockerfile` (for development, see [Running in Docker](#running-in-docker)).
+Pass the profile and the [variables](#environment-variables) as the container's environment, and leave the logs on
+stdout: Docker stores them.
 
 ```bash
+docker build -t promo-x-core promo-x-core
 docker run -d --name promo-x-core -p 8000:8000 \
   --env-file .env -e SPRING_PROFILES_ACTIVE=prod \
   --log-opt max-size=50m --log-opt max-file=5 \
-  <image>
+  promo-x-core
 ```
 
 Docker's default `json-file` log driver keeps every line forever unless `max-size` and `max-file` are set, as
@@ -188,7 +272,7 @@ Reading them:
 docker logs -f promo-x-core                                    # follow
 docker logs --since 30m promo-x-core | jq -R 'fromjson? // .'  # the last 30 minutes, readable
 docker logs promo-x-core | jq -cR 'fromjson? | select(.level == "ERROR")'
-docker compose logs -f promo-x-core                            # when started with Docker Compose
+docker compose -f docker-compose-dev.yaml -f docker-compose-dev.app.yaml logs -f promo_x_core  # with Docker Compose
 ```
 
 To collect them centrally, either run a collector that reads the container logs (Fluent Bit, Vector, Grafana Alloy,

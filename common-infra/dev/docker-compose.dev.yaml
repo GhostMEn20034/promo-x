@@ -26,6 +26,7 @@ services:
       retries: 20
       start_period: 30s
     networks:
+      - default
       - promo-x-net
 
   keycloak_postgres:
@@ -44,8 +45,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-    networks:
-      - promo-x-net
 
 volumes:
   keycloak_postgres_data:
