@@ -5,7 +5,8 @@ running, as described in [Running promo-x](../run.md).
 
 ## Prerequisites
 
-- Node.js and Yarn 1 (the project pins `yarn@1.22.22` in `package.json`).
+- Node.js and Yarn 1 (the project pins `yarn@1.22.22` in `package.json`), or Docker, to run it
+  [in Docker](#in-docker).
 - Keycloak with the dashboard's client, below.
 - promo-x-core on http://localhost:8000 with the `dev` profile, which allows the dashboard's origin
   (http://localhost:4200) through CORS. See [Running promo-x-core](../promo-x-core/run.md).
@@ -39,6 +40,28 @@ yarn start
 
 The dashboard runs on http://localhost:4200 and reloads when a source file changes. It redirects to Keycloak to log
 in first.
+
+### In Docker
+
+The same dev server also runs in a container, without Node.js or Yarn on your machine:
+
+```bash
+cd promo-x-dashboard
+docker compose -f docker-compose-dev.yaml up -d --build
+```
+
+It is `yarn start` inside the container, with the same development build, on the same http://localhost:4200. The
+compose file mounts `src/` and `public/` from your machine, so the page still reloads when a file changes. The
+container needs no network to Keycloak or promo-x-core: the browser calls them itself, on `localhost`.
+
+- Stop a `yarn start` that's running first: both use port 4200, the origin Keycloak and promo-x-core's CORS allow.
+- Run `up -d --build` again after changing `package.json`, `yarn.lock` or `angular.json`: they're part of the image,
+  not mounted.
+
+```bash
+docker compose -f docker-compose-dev.yaml logs -f promo_x_dashboard   # the dev server's output and build errors
+docker compose -f docker-compose-dev.yaml down
+```
 
 ## Configuration
 

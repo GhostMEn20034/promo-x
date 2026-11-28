@@ -24,4 +24,4 @@ Create a realm with your clients and roles, and a mapper that puts the realm rol
   in a container, with Docker Compose; in a container, it also needs `IDP_JWK_SET_URI`, with `IDP_ISSUER_URL`
   still on `localhost`.
 - [promo-x-dashboard](promo-x-dashboard/run.md): the staff web app. Its Keycloak client, configuration and build.
-  Start promo-x-core first.
+  Its dev server runs with `yarn start` or in a container, with Docker Compose. Start promo-x-core first.

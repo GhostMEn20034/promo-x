@@ -1,0 +1,13 @@
+# The dashboard's dev server, as yarn start runs it. The browser calls promo-x-core and Keycloak itself, on
+# localhost, so the container needs no network to them. Port 4200 is the origin Keycloak's redirect URIs and
+# promo-x-core's CORS allow.
+services:
+  promo_x_dashboard:
+    container_name: promo-x-dashboard
+    build: .
+    ports:
+      - "4200:4200"
+    volumes:
+      # The source from your machine, so the dev server rebuilds and reloads the page when a file changes
+      - ./src:/app/src
+      - ./public:/app/public
