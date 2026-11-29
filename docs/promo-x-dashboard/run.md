@@ -14,7 +14,8 @@ running, as described in [Running promo-x](../run.md).
 ## Keycloak client
 
 The dashboard logs in with the authorization code flow and PKCE, so the user signs in on Keycloak's page before the
-app opens. In the realm promo-x-core trusts (`promo-x-dev` by default), create a client:
+app opens. The [example realm](../run.md#importing-the-example-realm) already has its client; with your own realm,
+create it in the realm promo-x-core trusts (`promo-x-dev` by default):
 
 | Setting | Value |
 |---|---|
