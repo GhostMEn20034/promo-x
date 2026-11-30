@@ -1,4 +1,4 @@
-name: promo-x-core CI
+name: promo-x CI
 
 on:
   pull_request:
