@@ -1,4 +1,4 @@
-name: promo-x-core CI
+name: promo-x CI
 
 on:
   pull_request:
@@ -23,17 +23,22 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       core: ${{ steps.filter.outputs.core }}
+      dashboard: ${{ steps.filter.outputs.dashboard }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
             core:
               - 'promo-x-core/**'
               - 'common-infra/ci/keycloak/**'
-              - '.github/workflows/promo-x-core-ci.yml'
+              - '.github/workflows/promo-x-ci.yml'
+            dashboard:
+              - 'promo-x-dashboard/**'
+              - '.github/workflows/promo-x-ci.yml'
+            
 
   smoke-test:
     name: Smoke test
@@ -60,9 +65,9 @@ jobs:
       KEYCLOAK_CLIENT_SECRET: ci-smoke-test-secret
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
@@ -162,9 +167,9 @@ jobs:
         working-directory: promo-x-core
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
@@ -179,8 +184,35 @@ jobs:
 
       - name: Upload test reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: surefire-reports
           path: promo-x-core/target/surefire-reports/
           retention-days: 7
+
+  dashboard-tests:
+    name: Dashboard Tests
+    needs: changes
+    if: needs.changes.outputs.dashboard == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: promo-x-dashboard
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node JS
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: yarn
+          cache-dependency-path: promo-x-dashboard/yarn.lock
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      # Vitest in Node.js with jsdom: no browser needed
+      - name: Run tests
+        run: yarn test --watch=false
+
