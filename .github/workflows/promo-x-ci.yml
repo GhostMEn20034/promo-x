@@ -2,13 +2,13 @@ name: promo-x CI
 
 on:
   pull_request:
-    branches: [master]
+    branches: [dev]
   push:
-    branches: [master]
+    branches: [dev]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Superseded PR runs are cancelled; every master commit is still tested.
+  # Superseded PR runs are cancelled; every dev commit is still tested.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
