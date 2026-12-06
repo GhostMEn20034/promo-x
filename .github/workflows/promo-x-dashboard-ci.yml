@@ -1,14 +1,15 @@
 name: promo-x-dashboard CI
 
+# dev: tests only. master: tests, then deploy to Firebase Hosting (the deploy job below).
 on:
   pull_request:
     branches: [dev]
   push:
-    branches: [dev]
+    branches: [dev, master]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Superseded PR runs are cancelled; every dev commit is still tested.
+  # Superseded PR runs are cancelled; every dev and master commit is still tested.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -59,3 +60,50 @@ jobs:
       # Vitest in Node.js with jsdom: no browser needed
       - name: Run tests
         run: yarn test --watch=false
+
+  deploy:
+    name: Deploy to Firebase Hosting
+    # Skipped too when the tests were skipped (no dashboard changes) or failed.
+    needs: dashboard-tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Holds FIREBASE_SERVICE_ACCOUNT, FIREBASE_PROJECT_ID and PROMOX_API_URL; protection rules can be added in the repository settings.
+    environment: production
+    defaults:
+      run:
+        working-directory: promo-x-dashboard
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node JS
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: yarn
+          cache-dependency-path: promo-x-dashboard/yarn.lock
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      # Production configuration (the default): src/environments/environment.ts, with the backend URL set here.
+      # The backend host isn't fixed: after changing PROMOX_API_URL, re-run this workflow to deploy it.
+      - name: Build
+        env:
+          PROMOX_API_URL: ${{ vars.PROMOX_API_URL }}
+        run: |
+          if [ -z "$PROMOX_API_URL" ]; then
+            echo "::error::The PROMOX_API_URL variable is not set in the production environment"
+            exit 1
+          fi
+          # JSON.stringify quotes the URL as the JavaScript string literal --define expects.
+          yarn build --define "PROMOX_API_URL=$(node -p 'JSON.stringify(process.env.PROMOX_API_URL)')"
+
+      # Uploads dist/promo-x-dashboard/browser, as firebase.json sets it, to the live channel.
+      - name: Deploy
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          projectId: ${{ vars.FIREBASE_PROJECT_ID }}
+          channelId: live
+          entryPoint: promo-x-dashboard
