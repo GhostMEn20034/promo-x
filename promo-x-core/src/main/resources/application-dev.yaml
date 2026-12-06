@@ -1,3 +1,8 @@
+spring:
+  jpa:
+    # Prints every SQL query straight to stdout, bypassing the logger
+    show-sql: true
+
 logging:
   level:
     org.hibernate.engine.jdbc.batch.internal.BatchingBatch: TRACE
