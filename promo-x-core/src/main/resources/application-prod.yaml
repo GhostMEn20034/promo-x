@@ -1,0 +1,23 @@
+spring:
+  jpa:
+    # Off: when on, Hibernate prints every SQL query straight to stdout, bypassing the logger, so the lines
+    # aren't JSON, log levels can't silence them, and they expose query data.
+    show-sql: false
+
+logging:
+  level:
+    # Warnings and errors only, from the application and from the frameworks and libraries.
+    root: WARN
+    # The application's own code, stated apart from root so that changing root doesn't bring back its INFO logs.
+    com.promox.core: WARN
+    # Except the few startup lines ("Starting PromoXCoreApplication ...", "The following 1 profile is active",
+    # "Started PromoXCoreApplication in ..."): the main class's logger, which nothing else logs to.
+    com.promox.core.PromoXCoreApplication: INFO
+    # "Tomcat started on port ...": the line that says the app is serving.
+    org.springframework.boot.tomcat.TomcatWebServer: INFO
+
+app:
+  cors:
+    # Comma-separated, e.g. https://dashboard.example.com,https://admin.example.com.
+    # Unset or empty: no origin is allowed, so every cross-origin browser request is refused.
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:}
