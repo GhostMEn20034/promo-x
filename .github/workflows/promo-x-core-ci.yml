@@ -1,4 +1,4 @@
-name: promo-x CI
+name: promo-x-core CI
 
 on:
   pull_request:
@@ -19,11 +19,10 @@ jobs:
   # The workflow always runs so required checks never get stuck in "pending" on PRs that
   # don't touch promo-x-core; the jobs below are skipped instead, which counts as passing.
   changes:
-    name: Detect changes
+    name: Detect Changes (PromoX Core)
     runs-on: ubuntu-latest
     outputs:
       core: ${{ steps.filter.outputs.core }}
-      dashboard: ${{ steps.filter.outputs.dashboard }}
     steps:
       - uses: actions/checkout@v7
 
@@ -34,11 +33,7 @@ jobs:
             core:
               - 'promo-x-core/**'
               - 'common-infra/ci/keycloak/**'
-              - '.github/workflows/promo-x-ci.yml'
-            dashboard:
-              - 'promo-x-dashboard/**'
-              - '.github/workflows/promo-x-ci.yml'
-            
+              - '.github/workflows/promo-x-core-ci.yml'
 
   smoke-test:
     name: Smoke test
@@ -189,30 +184,4 @@ jobs:
           name: surefire-reports
           path: promo-x-core/target/surefire-reports/
           retention-days: 7
-
-  dashboard-tests:
-    name: Dashboard Tests
-    needs: changes
-    if: needs.changes.outputs.dashboard == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: promo-x-dashboard
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Node JS
-        uses: actions/setup-node@v7
-        with:
-          node-version: 26
-          cache: yarn
-          cache-dependency-path: promo-x-dashboard/yarn.lock
-
-      - name: Install dependencies
-        run: yarn install --frozen-lockfile
-
-      # Vitest in Node.js with jsdom: no browser needed
-      - name: Run tests
-        run: yarn test --watch=false
 

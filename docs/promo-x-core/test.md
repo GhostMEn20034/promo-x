@@ -35,5 +35,5 @@ Surefire may print `ForkStarter IOException: No value present` after the results
 
 ## CI
 
-CI (`.github/workflows/promo-x-ci.yml`) has two jobs for promo-x-core: the tests, and a smoke test that applies the
+CI (`.github/workflows/promo-x-core-ci.yml`) has two jobs for promo-x-core: the tests, and a smoke test that applies the
 migrations, starts the application against real PostgreSQL, Redis and Keycloak, and checks `/actuator/health`.

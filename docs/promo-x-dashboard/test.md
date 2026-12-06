@@ -23,3 +23,8 @@ The tests don't cover the production build or the formatting. Check them with:
 yarn build
 npx prettier --check src   # --write to fix the formatting
 ```
+
+## CI
+
+CI (`.github/workflows/promo-x-dashboard-ci.yml`) runs the unit tests once on pull requests to `dev` and on pushes to
+`dev`, when the change touches `promo-x-dashboard/` or the workflow itself.
