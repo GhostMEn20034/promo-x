@@ -25,7 +25,7 @@ Built as a modular monolith with Java 25, Spring Boot 4 and Spring Modulith, on 
 - [Testing promo-x-core](docs/promo-x-core/test.md): running the tests, their output, writing integration tests, CI.
 - [Running promo-x-dashboard](docs/promo-x-dashboard/run.md): the staff web app's Keycloak client, configuration
   and build.
-- [Testing promo-x-dashboard](docs/promo-x-dashboard/test.md): its unit tests.
+- [Testing promo-x-dashboard](docs/promo-x-dashboard/test.md): its unit tests, CI.
 
 ## Repository layout
 
@@ -48,7 +48,7 @@ Prerequisites: JDK 25 and Docker. Start Keycloak, then the services, as describe
 ## Testing
 
 - [Testing promo-x-core](docs/promo-x-core/test.md): integration tests with Testcontainers, and CI.
-- [Testing promo-x-dashboard](docs/promo-x-dashboard/test.md): unit tests with Vitest.
+- [Testing promo-x-dashboard](docs/promo-x-dashboard/test.md): unit tests with Vitest, and CI.
 
 ## License
 
