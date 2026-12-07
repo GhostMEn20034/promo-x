@@ -1,0 +1,8 @@
+# Applies the Flyway migrations and exits (MigrateAndExitRunner). Activated next to the environment's profile,
+# e.g. SPRING_PROFILES_ACTIVE=prod,migrate, by the one-off ECS task the deployment runs before updating the service.
+spring:
+  flyway:
+    enabled: true
+  main:
+    # No HTTP server: the task only migrates.
+    web-application-type: none

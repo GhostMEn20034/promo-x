@@ -103,7 +103,8 @@ jobs:
       - name: Deploy
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          projectId: ${{ vars.FIREBASE_PROJECT_ID }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_PROMO_X_DASHBOARD }}
+          projectId: promo-x-dashboard
           channelId: live
           entryPoint: promo-x-dashboard
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
