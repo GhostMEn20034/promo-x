@@ -1,6 +1,7 @@
 name: promo-x-core CI
 
-# dev: tests only. master: tests, then deploy to ECS Fargate (the deploy job below).
+# dev: tests only. master: tests, then deploy to ECS Fargate (the deploy job below); when the stack's template
+# changed, the infra job updates the stack first.
 on:
   pull_request:
     branches: [dev]
@@ -24,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       core: ${{ steps.filter.outputs.core }}
+      infra: ${{ steps.filter.outputs.infra }}
     steps:
       - uses: actions/checkout@v7
 
@@ -35,6 +37,10 @@ jobs:
               - 'promo-x-core/**'
               - 'common-infra/ci/keycloak/**'
               - '.github/workflows/promo-x-core-ci.yml'
+            # Only the app's stack: cfn-deploy-role.yaml grants this workflow its permissions, so it's never
+            # deployed from here.
+            infra:
+              - 'promo-x-core/infra/aws/ecs-fargate.yaml'
 
   smoke-test:
     name: Smoke test
@@ -187,12 +193,109 @@ jobs:
           retention-days: 7
 
 
+  # Updates the stack of promo-x-core/infra/aws/ecs-fargate.yaml when the template changed. CloudFormation acts with
+  # its own role (from cfn-deploy-role.yaml); this job's role may only start the update. Runs before the deploy job,
+  # so both never change the service at once.
+  infra:
+    name: Update CloudFormation stack
+    needs: changes
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/master'
+      && needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # The same environment, role and values as the deploy job.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      STACK_NAME: promox-core
+      CFN_ROLE_NAME: promox-core-cfn-role
+      ECS_CLUSTER: promox-core-cluster
+      ECS_SERVICE: promox-core-service
+      CONTAINER_NAME: promox-core
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # ImageUri is the image the service runs now, so the update never rolls it back to an older one. The values
+      # the deploy job sets come from GitHub here too; every other parameter keeps the stack's current value.
+      - name: Deploy the stack
+        env:
+          APP_SECRET_ARN: ${{ secrets.AWS_PROMO_X_CORE_SECRET_ARN }}
+          IDP_ISSUER_URL: ${{ vars.IDP_ISSUER_URL }}
+          CORS_ALLOWED_ORIGINS: ${{ vars.PROMO_X_DASHBOARD_URL }}
+        run: |
+          for var in APP_SECRET_ARN IDP_ISSUER_URL CORS_ALLOWED_ORIGINS; do
+            if [ -z "${!var}" ]; then
+              echo "::error::$var is empty: set the secret AWS_PROMO_X_CORE_SECRET_ARN and the variables IDP_ISSUER_URL and PROMO_X_DASHBOARD_URL in the production environment"
+              exit 1
+            fi
+          done
+
+          # The stack is created by hand (see the README): this job only updates it.
+          if ! aws cloudformation describe-stacks --stack-name "$STACK_NAME" > /dev/null; then
+            echo "::error::Stack $STACK_NAME doesn't exist or can't be read: create it first, see promo-x-core/infra/aws/README.md"
+            exit 1
+          fi
+
+          TASK_DEF_ARN=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' \
+            --output text)
+          IMAGE_URI=$(aws ecs describe-task-definition \
+            --task-definition "$TASK_DEF_ARN" \
+            --query "taskDefinition.containerDefinitions[?name=='$CONTAINER_NAME'] | [0].image" \
+            --output text)
+          if [ -z "$IMAGE_URI" ] || [ "$IMAGE_URI" = "None" ]; then
+            echo "::error::Couldn't read the image the service $ECS_SERVICE runs (task definition $TASK_DEF_ARN)"
+            exit 1
+          fi
+          echo "Keeping the running image $IMAGE_URI"
+
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+          aws cloudformation deploy \
+            --stack-name "$STACK_NAME" \
+            --template-file promo-x-core/infra/aws/ecs-fargate.yaml \
+            --role-arn "arn:aws:iam::${ACCOUNT_ID}:role/${CFN_ROLE_NAME}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              "ImageUri=$IMAGE_URI" \
+              "AppSecretArn=$APP_SECRET_ARN" \
+              "IdpIssuerUrl=$IDP_ISSUER_URL" \
+              "CorsAllowedOrigins=$CORS_ALLOWED_ORIGINS"
+
+      - name: Show why the update failed
+        if: failure()
+        run: |
+          aws cloudformation describe-stack-events \
+            --stack-name "$STACK_NAME" \
+            --max-items 50 \
+            --query "StackEvents[?contains(ResourceStatus, 'FAILED')].[Timestamp, LogicalResourceId, ResourceStatus, ResourceStatusReason]" \
+            --output table || true
+
   # The AWS resources come from promo-x-core/infra/aws/ecs-fargate.yaml (see the README next to it).
   deploy:
     name: Deploy to ECS Fargate
-    # Skipped too when the tests were skipped (no promo-x-core changes) or failed.
-    needs: [smoke-test, tests]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    # After the infra job, when it ran. Skipped too when the tests were skipped (no promo-x-core changes) or failed,
+    # or when the stack update failed.
+    needs: [smoke-test, tests, infra]
+    if: >-
+      !cancelled()
+      && github.event_name == 'push' && github.ref == 'refs/heads/master'
+      && needs.smoke-test.result == 'success' && needs.tests.result == 'success'
+      && (needs.infra.result == 'success' || needs.infra.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     # Holds the secrets AWS_ROLE_ARN and AWS_PROMO_X_CORE_SECRET_ARN, and the variables AWS_REGION, ECR_REPOSITORY,

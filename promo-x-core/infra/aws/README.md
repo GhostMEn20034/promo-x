@@ -1,7 +1,8 @@
 # promo-x-core on AWS (ECS Fargate)
 
-`ecs-fargate.yaml` creates the ECS cluster and service, the task definition, the security group, the log group and
-the task execution role. The ECR repository already exists and isn't part of the stack: its name is the
+`ecs-fargate.yaml` creates the ECS cluster and service, the task definition, the security groups, the log group, the
+task execution role and the HTTPS endpoint. After its first creation, the workflow's infra job applies changes to it
+(see "Updating the stack later"). The ECR repository already exists and isn't part of the stack: its name is the
 `EcrRepositoryName` parameter. The deploy job in `.github/workflows/promo-x-core-ci.yml` runs on every
 push to `master` that changes promo-x-core, once the tests pass:
 
@@ -12,8 +13,19 @@ push to `master` that changes promo-x-core, once the tests pass:
 4. points the service at the new revision and waits until it runs. A deployment whose tasks keep failing goes back to
    the previous revision (deployment circuit breaker), and the job fails.
 
-The service has no load balancer: the task gets a public IP, which changes whenever a task is replaced (every
-deploy). The address is in the ECS console: cluster → service → Tasks → task → Public IP; the API is on port 8000.
+The API is served over HTTPS by API Gateway, at the stack's `ApiUrl` output
+(`https://<api id>.execute-api.<region>.amazonaws.com`, AWS's certificate, no domain needed). There's no load balancer:
+API Gateway reaches the task through a VPC link, at the address ECS registers in Cloud Map for each running task, so
+the URL stays the same across deploys. The task accepts traffic from the VPC link only; its public IP is for outbound
+traffic (ECR, Secrets Manager, the database). API Gateway gives up on a request after 30 seconds.
+
+The dashboard's `PROMOX_API_URL` (GitHub variable of promo-x-dashboard's deploy) is the `ApiUrl` output.
+
+The service scales between 1 and 3 tasks (the scalable target's `MinCapacity` and `MaxCapacity`), adding one when
+their average CPU stays above 70% and removing one, more slowly, when it stays well below. `DesiredCount` is only the
+starting number; `0` stops the service and removes its auto scaling. Each task holds up to 10 database connections
+(`SQL_POOL_MAX_SIZE`), so the database must accept 10 × `MaxCapacity`, plus the migration task's. A new task takes a
+minute or two to start, so scaling absorbs sustained load, not sudden spikes.
 
 ## Configuration
 
@@ -78,12 +90,43 @@ The deploy job expects the stack's default `AppName`, `promox-core`: it uses the
 5. **Start the service.** Update the stack with `DesiredCount=1` and `ImageUri` set to the image the job pushed, the
    stack's `RepositoryUri` output followed by `:<commit SHA>`.
 
+6. **Stack updates from the workflow.** Create the stack of `cfn-deploy-role.yaml` once, by hand, with an
+   administrator's credentials (it creates IAM resources). It creates `promox-core-cfn-role`, the role CloudFormation
+   updates the app stack with, and attaches the policy `promox-core-github-stack-update` to the GitHub deploy role:
+
+   ```bash
+   aws cloudformation deploy \
+     --stack-name promox-core-cfn-deploy-role \
+     --template-file promo-x-core/infra/aws/cfn-deploy-role.yaml \
+     --capabilities CAPABILITY_NAMED_IAM
+   ```
+
+   Its parameters default to the names used here (`AppName` and `AppStackName` `promox-core`, `GitHubDeployRoleName`
+   `github-actions-promox-deploy`). Create it, and the app stack, before merging a change to `ecs-fargate.yaml`: the
+   infra job fails while either is missing.
+
 ## Updating the stack later
 
-The deploy job registers task definition revisions the stack doesn't know about. A stack update that changes the
-task definition (an environment variable, CPU, memory) registers a new revision from the template and deploys it, so
-give `ImageUri` the image that runs now, or the service goes back to an older one. The image is in the ECS console:
-the service's task definition → container → Image.
+**From the workflow (the usual way).** Change `ecs-fargate.yaml` and merge it to `master`. The workflow's infra job
+updates the stack before the deploy job runs, with:
+
+- `ImageUri`: the image the service runs now, read from the service, so the update never rolls it back;
+- `AppSecretArn`, `IdpIssuerUrl`, `CorsAllowedOrigins`: from GitHub, the same values the deploy job uses;
+- every other parameter: the stack's current value.
+
+CloudFormation acts with `promox-core-cfn-role`, which can manage only this template's resource types; the GitHub role
+may only start the update. If the update fails, the job prints the stack's failed events, and CloudFormation rolls the
+stack back. `cfn-deploy-role.yaml` is never deployed by the workflow: it grants the workflow its permissions, so a
+change to it is applied by hand, as in step 6.
+
+Sizes and scaling (task CPU and memory, the port, `MinCapacity`, `MaxCapacity`, the CPU target) are plain values in
+the template, so a change to them goes through the workflow like any other.
+
+**Parameters** (`DesiredCount`, `VpcId`, `SubnetIds`, `EcrRepositoryName`) keep their value when the workflow updates
+the stack, even when their default in the template changes. Change one by hand: in the console, stack → Update → Use
+existing template, with `ImageUri` set to the image that runs now (ECS console: the service's task definition →
+container → Image). A stack update that changes the task definition registers a new revision from the template and
+deploys it, so an older `ImageUri` puts the service back on an older image.
 
 ## Logs
 

@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
-  promo-x-core on ECS Fargate (no load balancer): cluster, service with a public IP, logs. The image comes from an
-  existing ECR repository, which this stack doesn't create.
+  promo-x-core on ECS Fargate (no load balancer): cluster, service, logs, and an HTTPS endpoint (API Gateway HTTP API
+  reaching the task through a VPC link and Cloud Map). The image comes from an existing ECR repository, which this
+  stack doesn't create.
   Secrets come from one Secrets Manager secret. Flyway runs as a one-off task in the deploy workflow, not at startup.
 
 Parameters:
@@ -20,19 +21,13 @@ Parameters:
   SubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
     Description: Public subnets of the VPC (the task pulls its image through its public IP; there's no NAT gateway)
-  ContainerPort:
-    Type: Number
-    Default: 8000
-  Cpu:
-    Type: String
-    Default: '512'
-  Memory:
-    Type: String
-    Default: '1024'
   DesiredCount:
     Type: Number
     Default: 1
-    Description: 0 on the first creation, until the deploy workflow has run the migrations (see README.md)
+    Description: >-
+      0: the service is stopped, without auto scaling; 0 on the first creation, until the deploy workflow has run the
+      migrations (see README.md). Otherwise the starting number of tasks, between the scalable target's MinCapacity
+      and MaxCapacity; auto scaling changes it from there.
   ImageUri:
     Type: String
     Description: >-
@@ -51,6 +46,10 @@ Parameters:
     Description: >-
       Full ARN of the Secrets Manager secret, with its random 6-character suffix. JSON keys: SQL_HOST (host:port),
       SQL_DATABASE, SQL_USER, SQL_PASSWORD, REDIS_HOST (host:port), REDIS_PASSWORD
+
+Conditions:
+  # DesiredCount 0 stops the service: no auto scaling then, or its minimum would start a task.
+  ServiceRunning: !Not [!Equals [!Ref DesiredCount, '0']]
 
 Resources:
   AppLogGroup:
@@ -83,16 +82,46 @@ Resources:
                 Action: secretsmanager:GetSecretValue
                 Resource: !Ref AppSecretArn
 
+  # The VPC link's network interfaces: the only source the task accepts traffic from.
+  VpcLinkSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: API Gateway VPC link to the Fargate task
+      VpcId: !Ref VpcId
+
   ServiceSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Allow inbound traffic to the Spring Boot port of the Fargate task
+      GroupDescription: Allow inbound traffic to the Spring Boot port of the Fargate task from the API Gateway VPC link only
       VpcId: !Ref VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
-          FromPort: !Ref ContainerPort
-          ToPort: !Ref ContainerPort
-          CidrIp: 0.0.0.0/0
+          # The application's port (server.port in application.yaml), as in the task definition.
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref VpcLinkSecurityGroup
+
+  # ECS registers every running task of the service here (an SRV record: its private IP and port), and removes it
+  # when the task stops, so API Gateway always finds the current task without a load balancer.
+  ServiceNamespace:
+    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
+    Properties:
+      Name: !Sub ${AppName}.local
+      Vpc: !Ref VpcId
+
+  DiscoveryService:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: !Ref AppName
+      NamespaceId: !Ref ServiceNamespace
+      DnsConfig:
+        RoutingPolicy: MULTIVALUE
+        DnsRecords:
+          - Type: SRV
+            TTL: 10
+      # Healthy while ECS reports the task running.
+      HealthCheckCustomConfig:
+        FailureThreshold: 1
 
   EcsCluster:
     Type: AWS::ECS::Cluster
@@ -106,15 +135,18 @@ Resources:
       NetworkMode: awsvpc
       RequiresCompatibilities:
         - FARGATE
-      Cpu: !Ref Cpu
-      Memory: !Ref Memory
+      # 0.5 vCPU and 1 GB, for each task. Fargate accepts only some pairs (e.g. 256/512-2048, 512/1024-4096,
+      # 1024/2048-8192); the JVM takes 75% of the memory (JAVA_TOOL_OPTIONS below).
+      Cpu: '512'
+      Memory: '1024'
       ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
       ContainerDefinitions:
         - Name: !Ref AppName
           Image: !Ref ImageUri
           Essential: true
           PortMappings:
-            - ContainerPort: !Ref ContainerPort
+            # server.port in application.yaml
+            - ContainerPort: 8000
               Protocol: tcp
           Environment:
             - Name: JAVA_TOOL_OPTIONS
@@ -160,7 +192,12 @@ Resources:
         DeploymentCircuitBreaker:
           Enable: true
           Rollback: true
-      # The deploy workflow runs the migration task with this same network configuration.
+      ServiceRegistries:
+        - RegistryArn: !GetAtt DiscoveryService.Arn
+          ContainerName: !Ref AppName
+          ContainerPort: 8000
+      # The deploy workflow runs the migration task with this same network configuration. The public IP is for
+      # outbound traffic only (ECR, Secrets Manager, the database): the security group lets in only the VPC link.
       NetworkConfiguration:
         AwsvpcConfiguration:
           Subnets: !Ref SubnetIds
@@ -168,7 +205,82 @@ Resources:
             - !Ref ServiceSecurityGroup
           AssignPublicIp: ENABLED
 
+  # Uses Application Auto Scaling's service-linked role for ECS.
+  ScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Condition: ServiceRunning
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub service/${EcsCluster}/${FargateService.Name}
+      MinCapacity: 1
+      # Each task holds up to SQL_POOL_MAX_SIZE (10) database connections, so the database must accept
+      # MaxCapacity x 10, plus the migration task's.
+      MaxCapacity: 3
+
+  # Adds a task when the average CPU stays above the target, removes one when it stays well below. Scaling in
+  # waits longer, so a short lull doesn't stop a task that's needed again a minute later.
+  CpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: ServiceRunning
+    Properties:
+      PolicyName: !Sub ${AppName}-cpu-target-tracking
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        # Average CPU (%) of the service's tasks
+        TargetValue: 70
+        ScaleOutCooldown: 60
+        ScaleInCooldown: 300
+
+  # HTTPS in front of the task: https://<api id>.execute-api.<region>.amazonaws.com, with AWS's certificate. Every
+  # request goes unchanged to the task, through the VPC link to the address Cloud Map has for it.
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${AppName}-api
+      ProtocolType: HTTP
+
+  VpcLink:
+    Type: AWS::ApiGatewayV2::VpcLink
+    Properties:
+      Name: !Sub ${AppName}-vpc-link
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcLinkSecurityGroup
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      ConnectionType: VPC_LINK
+      ConnectionId: !Ref VpcLink
+      IntegrationUri: !GetAtt DiscoveryService.Arn
+      PayloadFormatVersion: '1.0'
+
+  # Every method and path, CORS preflights included: the application answers them.
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: $default
+      Target: !Sub integrations/${ApiIntegration}
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+
 Outputs:
+  ApiUrl:
+    Description: The API's HTTPS base URL, for the dashboard
+    Value: !GetAtt HttpApi.ApiEndpoint
   RepositoryUri:
     Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepositoryName}
   ClusterName:
