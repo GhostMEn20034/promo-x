@@ -1,0 +1,201 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Lets the infra job of .github/workflows/promo-x-core-ci.yml update the promo-x-core stack (ecs-fargate.yaml): the
+  role CloudFormation acts with, and the GitHub deploy role's permission to start an update with it. Created and
+  updated by hand only: it grants the workflow its permissions, so the workflow never deploys it.
+
+Parameters:
+  AppName:
+    Type: String
+    Default: promox-core
+    Description: The app stack's AppName; its resource names start with it
+  AppStackName:
+    Type: String
+    Default: promox-core
+    Description: Name of the app stack (ecs-fargate.yaml) the workflow updates
+  GitHubDeployRoleName:
+    Type: String
+    Default: github-actions-promox-deploy
+    Description: Name of the existing role the GitHub workflow assumes
+
+Resources:
+  # CloudFormation creates, changes and deletes the app stack's resources with this role, not with the caller's
+  # permissions. It covers the resource types of ecs-fargate.yaml and nothing else.
+  CloudFormationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AppName}-cfn-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: manage-app-stack-resources
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Ecs
+                Effect: Allow
+                Action:
+                  - ecs:CreateCluster
+                  - ecs:UpdateCluster
+                  - ecs:DeleteCluster
+                  - ecs:RegisterTaskDefinition
+                  - ecs:DeregisterTaskDefinition
+                  - ecs:CreateService
+                  - ecs:UpdateService
+                  - ecs:DeleteService
+                  - ecs:TagResource
+                  - ecs:UntagResource
+                  - ecs:Describe*
+                  - ecs:List*
+                Resource: '*'
+              - Sid: SecurityGroups
+                Effect: Allow
+                Action:
+                  - ec2:Describe*
+                  - ec2:CreateSecurityGroup
+                  - ec2:DeleteSecurityGroup
+                  - ec2:AuthorizeSecurityGroupIngress
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:AuthorizeSecurityGroupEgress
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:CreateTags
+                  - ec2:DeleteTags
+                Resource: '*'
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:DeleteLogGroup
+                  - logs:DescribeLogGroups
+                  - logs:PutRetentionPolicy
+                  - logs:DeleteRetentionPolicy
+                  - logs:TagResource
+                  - logs:UntagResource
+                  - logs:ListTagsForResource
+                Resource: '*'
+              # The task execution role only, by its exact name.
+              - Sid: ExecutionRole
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:DetachRolePolicy
+                  # Registering the task definition passes the role to ECS.
+                  - iam:PassRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${AppName}-ecs-execution-role
+              # Only the managed policy the template attaches, so the role can't be given broader ones.
+              - Sid: ExecutionRoleManagedPolicy
+                Effect: Allow
+                Action: iam:AttachRolePolicy
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${AppName}-ecs-execution-role
+                Condition:
+                  ArnEquals:
+                    iam:PolicyARN: arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+              - Sid: ServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    iam:AWSServiceName:
+                      - ecs.amazonaws.com
+                      - ops.apigateway.amazonaws.com
+                      - ecs.application-autoscaling.amazonaws.com
+              # The service's scalable target and its target tracking policy, which manages its own alarms.
+              - Sid: AutoScaling
+                Effect: Allow
+                Action:
+                  - application-autoscaling:RegisterScalableTarget
+                  - application-autoscaling:DeregisterScalableTarget
+                  - application-autoscaling:DescribeScalableTargets
+                  - application-autoscaling:PutScalingPolicy
+                  - application-autoscaling:DeleteScalingPolicy
+                  - application-autoscaling:DescribeScalingPolicies
+                  - application-autoscaling:DescribeScalingActivities
+                  - application-autoscaling:TagResource
+                  - application-autoscaling:UntagResource
+                  - application-autoscaling:ListTagsForResource
+                Resource: '*'
+              - Sid: AutoScalingAlarms
+                Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricAlarm
+                  - cloudwatch:DeleteAlarms
+                  - cloudwatch:DescribeAlarms
+                Resource: '*'
+              # The HTTP API, its integration, route and stage, and the VPC link.
+              - Sid: ApiGateway
+                Effect: Allow
+                Action:
+                  - apigateway:GET
+                  - apigateway:POST
+                  - apigateway:PUT
+                  - apigateway:PATCH
+                  - apigateway:DELETE
+                Resource: !Sub arn:aws:apigateway:${AWS::Region}::/*
+              # The Cloud Map namespace and service, and the Route 53 private zone behind the namespace.
+              - Sid: CloudMap
+                Effect: Allow
+                Action:
+                  - servicediscovery:*
+                Resource: '*'
+              - Sid: PrivateDnsZone
+                Effect: Allow
+                Action:
+                  - route53:CreateHostedZone
+                  - route53:DeleteHostedZone
+                  - route53:GetHostedZone
+                  - route53:ListHostedZonesByName
+                  - route53:ChangeResourceRecordSets
+                  - route53:ListResourceRecordSets
+                  - route53:GetChange
+                  - route53:ChangeTagsForResource
+                  - route53:AssociateVPCWithHostedZone
+                  - route53:DisassociateVPCFromHostedZone
+                Resource: '*'
+
+  # Added to the existing GitHub deploy role: start updates of the app stack, with CloudFormationRole only.
+  GitHubStackUpdatePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub ${AppName}-github-stack-update
+      Roles:
+        - !Ref GitHubDeployRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: UpdateAppStack
+            Effect: Allow
+            Action:
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeStackEvents
+              - cloudformation:CreateChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:DeleteChangeSet
+            Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStackName}/*
+          - Sid: PassCloudFormationRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt CloudFormationRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: cloudformation.amazonaws.com
+
+Outputs:
+  CloudFormationRoleArn:
+    Value: !GetAtt CloudFormationRole.Arn
