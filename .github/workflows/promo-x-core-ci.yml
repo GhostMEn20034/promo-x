@@ -456,15 +456,30 @@ jobs:
           aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
 
           # A rolled-back deployment is stable too, but on the previous revision: check that the new one is live.
-          read -r LIVE_TASK_DEF ROLLOUT_STATE < <(aws ecs describe-services \
-            --cluster "$ECS_CLUSTER" \
-            --services "$ECS_SERVICE" \
-            --query "services[0].deployments[?status=='PRIMARY'] | [0].[taskDefinition, rolloutState]" \
-            --output text)
+          # ECS marks the deployment COMPLETED a little after the service is stable, so wait for it (up to 5 min).
+          # With no task to run (desired count 0, before the service is started), the new revision being the
+          # primary one is all there is to check.
+          for _ in $(seq 1 30); do
+            read -r LIVE_TASK_DEF ROLLOUT_STATE DESIRED < <(aws ecs describe-services \
+              --cluster "$ECS_CLUSTER" \
+              --services "$ECS_SERVICE" \
+              --query "services[0].deployments[?status=='PRIMARY'] | [0].[taskDefinition, rolloutState, desiredCount]" \
+              --output text)
 
-          if [ "$LIVE_TASK_DEF" != "$TASK_DEF_ARN" ] || [ "$ROLLOUT_STATE" != "COMPLETED" ]; then
-            echo "::error::The deployment didn't complete: the service runs $LIVE_TASK_DEF ($ROLLOUT_STATE). See the service's events and the log group /ecs/promox-core."
-            exit 1
-          fi
+            if [ "$LIVE_TASK_DEF" != "$TASK_DEF_ARN" ] || [ "$ROLLOUT_STATE" = "FAILED" ]; then
+              echo "::error::The deployment failed: the service runs $LIVE_TASK_DEF ($ROLLOUT_STATE). See the service's events and the log group /ecs/promox-core."
+              exit 1
+            fi
+            if [ "$ROLLOUT_STATE" = "COMPLETED" ]; then
+              echo "Deployed $TASK_DEF_ARN"
+              exit 0
+            fi
+            if [ "$DESIRED" = "0" ]; then
+              echo "::notice::Deployed $TASK_DEF_ARN to a service with no running task (desired count 0)"
+              exit 0
+            fi
+            sleep 10
+          done
 
-          echo "Deployed $TASK_DEF_ARN"
+          echo "::error::The deployment of $TASK_DEF_ARN didn't complete in 5 minutes (still $ROLLOUT_STATE). See the service's events and the log group /ecs/promox-core."
+          exit 1

@@ -178,10 +178,13 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # The calls of aws cloudformation deploy (GetTemplateSummary: which parameters the stack has now), and
+          # DescribeStackEvents for the job's failure output.
           - Sid: UpdateAppStack
             Effect: Allow
             Action:
               - cloudformation:DescribeStacks
+              - cloudformation:GetTemplateSummary
               - cloudformation:DescribeStackEvents
               - cloudformation:CreateChangeSet
               - cloudformation:DescribeChangeSet
