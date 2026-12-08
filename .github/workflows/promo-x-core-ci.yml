@@ -1,14 +1,15 @@
 name: promo-x-core CI
 
+# dev: tests only. master: tests, then deploy to ECS Fargate (the deploy job below).
 on:
   pull_request:
     branches: [dev]
   push:
-    branches: [dev]
+    branches: [dev, master]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Superseded PR runs are cancelled; every dev commit is still tested.
+  # Superseded PR runs are cancelled; every dev and master commit is still tested.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -185,3 +186,182 @@ jobs:
           path: promo-x-core/target/surefire-reports/
           retention-days: 7
 
+
+  # The AWS resources come from promo-x-core/infra/aws/ecs-fargate.yaml (see the README next to it).
+  deploy:
+    name: Deploy to ECS Fargate
+    # Skipped too when the tests were skipped (no promo-x-core changes) or failed.
+    needs: [smoke-test, tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # Holds the secrets AWS_ROLE_ARN and AWS_PROMO_X_CORE_SECRET_ARN, and the variables AWS_REGION, ECR_REPOSITORY,
+    # IDP_ISSUER_URL and PROMO_X_DASHBOARD_URL. The role's trust policy must allow this environment:
+    # token.actions.githubusercontent.com:sub = repo:<owner>/<repo>:environment:production
+    environment: production
+    permissions:
+      contents: read
+      # The OIDC token the role is assumed with: no AWS keys are stored in GitHub.
+      id-token: write
+
+    # The stack's resource names, for its default AppName (promox-core).
+    env:
+      ECS_CLUSTER: promox-core-cluster
+      ECS_SERVICE: promox-core-service
+      TASK_FAMILY: promox-core-task
+      CONTAINER_NAME: promox-core
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: promo-x-core
+          push: true
+          tags: ${{ steps.login-ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # The latest revision with the new image, and with the issuer URL, the CORS origins and the secret's keys
+      # taken from GitHub; everything else (CPU, memory, other variables) stays as the stack set it. Registered
+      # before the migration because run-task can't override a container's image.
+      - name: Register task definition with the new image
+        id: task-def
+        env:
+          IMAGE_URI: ${{ steps.login-ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+          # Must be the stack's AppSecretArn: the execution role may read only that secret.
+          APP_SECRET_ARN: ${{ secrets.AWS_PROMO_X_CORE_SECRET_ARN }}
+          IDP_ISSUER_URL: ${{ vars.IDP_ISSUER_URL }}
+          CORS_ALLOWED_ORIGINS: ${{ vars.PROMO_X_DASHBOARD_URL }}
+        run: |
+          for var in APP_SECRET_ARN IDP_ISSUER_URL CORS_ALLOWED_ORIGINS; do
+            if [ -z "${!var}" ]; then
+              echo "::error::$var is empty: set the secret AWS_PROMO_X_CORE_SECRET_ARN and the variables IDP_ISSUER_URL and PROMO_X_DASHBOARD_URL in the production environment"
+              exit 1
+            fi
+          done
+
+          aws ecs describe-task-definition --task-definition "$TASK_FAMILY" --query taskDefinition > current.json
+
+          if ! jq -e --arg name "$CONTAINER_NAME" 'any(.containerDefinitions[]; .name == $name)' current.json > /dev/null; then
+            echo "::error::Task definition $TASK_FAMILY has no container named $CONTAINER_NAME"
+            exit 1
+          fi
+
+          # Without the read-only fields describe returns and register refuses. A variable or secret is replaced
+          # by name, so the others stay; each secret is <secret ARN>:<JSON key>:: (the current version).
+          jq --arg name "$CONTAINER_NAME" --arg image "$IMAGE_URI" --arg secretArn "$APP_SECRET_ARN" \
+             --arg issuer "$IDP_ISSUER_URL" --arg cors "$CORS_ALLOWED_ORIGINS" '
+            def setenv($k; $v): (. // []) | map(select(.name != $k)) + [{name: $k, value: $v}];
+            def setsecret($k): (. // []) | map(select(.name != $k)) + [{name: $k, valueFrom: "\($secretArn):\($k)::"}];
+            del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+                .registeredAt, .registeredBy, .deregisteredAt)
+            | .containerDefinitions |= map(
+                if .name == $name then
+                  .image = $image
+                  | .environment |= (setenv("IDP_ISSUER_URL"; $issuer) | setenv("CORS_ALLOWED_ORIGINS"; $cors))
+                  | .secrets |= (setsecret("SQL_HOST") | setsecret("SQL_DATABASE") | setsecret("SQL_USER")
+                                 | setsecret("SQL_PASSWORD") | setsecret("REDIS_HOST") | setsecret("REDIS_PASSWORD"))
+                else . end)
+          ' current.json > task-definition.json
+
+          TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://task-definition.json \
+            --query taskDefinition.taskDefinitionArn \
+            --output text)
+
+          echo "Registered $TASK_DEF_ARN"
+          echo "arn=$TASK_DEF_ARN" >> "$GITHUB_OUTPUT"
+
+      # The new image with the migrate profile (application-migrate.yaml): it applies the Flyway migrations and
+      # exits. Runs in the service's own subnets and security group, so it reaches the database as the service does.
+      - name: Run database migrations
+        env:
+          TASK_DEF_ARN: ${{ steps.task-def.outputs.arn }}
+        run: |
+          NETWORK_CONFIG=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query 'services[0].networkConfiguration' \
+            --output json)
+
+          OVERRIDES=$(jq -n --arg name "$CONTAINER_NAME" '{
+            containerOverrides: [{
+              name: $name,
+              environment: [{name: "SPRING_PROFILES_ACTIVE", value: "prod,migrate"}]
+            }]
+          }')
+
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "$ECS_CLUSTER" \
+            --launch-type FARGATE \
+            --task-definition "$TASK_DEF_ARN" \
+            --count 1 \
+            --started-by github-actions-migration \
+            --network-configuration "$NETWORK_CONFIG" \
+            --overrides "$OVERRIDES" \
+            --query 'tasks[0].taskArn' \
+            --output text)
+
+          if [ -z "$TASK_ARN" ] || [ "$TASK_ARN" = "None" ]; then
+            echo "::error::The migration task did not start"
+            exit 1
+          fi
+
+          echo "Started migration task $TASK_ARN; its logs are in CloudWatch, log group /ecs/promox-core"
+          # Polls for up to 10 minutes.
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN"
+
+          read -r EXIT_CODE STOPPED_REASON < <(aws ecs describe-tasks \
+            --cluster "$ECS_CLUSTER" \
+            --tasks "$TASK_ARN" \
+            --query 'tasks[0].[containers[0].exitCode, stoppedReason]' \
+            --output text)
+
+          echo "Migration task exit code: $EXIT_CODE ($STOPPED_REASON)"
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "::error::Migrations failed: exit code $EXIT_CODE ($STOPPED_REASON)"
+            exit 1
+          fi
+
+      - name: Deploy to the service
+        env:
+          TASK_DEF_ARN: ${{ steps.task-def.outputs.arn }}
+        run: |
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$ECS_SERVICE" \
+            --task-definition "$TASK_DEF_ARN" \
+            --query 'service.serviceName' \
+            --output text
+
+          # Polls for up to 10 minutes.
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+
+          # A rolled-back deployment is stable too, but on the previous revision: check that the new one is live.
+          read -r LIVE_TASK_DEF ROLLOUT_STATE < <(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query "services[0].deployments[?status=='PRIMARY'] | [0].[taskDefinition, rolloutState]" \
+            --output text)
+
+          if [ "$LIVE_TASK_DEF" != "$TASK_DEF_ARN" ] || [ "$ROLLOUT_STATE" != "COMPLETED" ]; then
+            echo "::error::The deployment didn't complete: the service runs $LIVE_TASK_DEF ($ROLLOUT_STATE). See the service's events and the log group /ecs/promox-core."
+            exit 1
+          fi
+
+          echo "Deployed $TASK_DEF_ARN"
