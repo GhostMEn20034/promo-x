@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Superseded PR runs are cancelled; every dev and master commit is still tested.
+  # Superseded PR runs are canceled; every dev and master commit is still tested.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
